@@ -6,7 +6,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { extractAllExpiredProducts, toCSV } = require('./generate_report');
+const { extractAllExpiredProducts, toCSV, mergeReportRecords } = require('./generate_report');
 
 // Load environment variables
 function loadEnv() {
@@ -255,14 +255,26 @@ const server = http.createServer(async (req, res) => {
             fromDate: fromDate
           });
           if (records && records.length > 0) {
+            // Merge with existing cachedReport or latest_report.json so historical expired items are never lost!
+            let baseRecords = cachedReport || [];
+            if (!baseRecords.length) {
+              try {
+                const jsonPath = path.join(__dirname, 'latest_report.json');
+                if (fs.existsSync(jsonPath)) {
+                  baseRecords = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+                }
+              } catch (_) {}
+            }
+            const mergedRecords = mergeReportRecords(baseRecords, records);
+
             // Recalculate status before caching so fresh data also gets correct values
-            cachedReport = recalculateStatus(records);
+            cachedReport = recalculateStatus(mergedRecords);
             lastExtractedTime = new Date();
             try {
-              fs.writeFileSync(path.join(__dirname, 'latest_report.json'), JSON.stringify(records, null, 2), 'utf8');
+              fs.writeFileSync(path.join(__dirname, 'latest_report.json'), JSON.stringify(mergedRecords, null, 2), 'utf8');
             } catch (_) {
               try {
-                fs.writeFileSync(path.join(os.tmpdir(), 'latest_report.json'), JSON.stringify(records, null, 2), 'utf8');
+                fs.writeFileSync(path.join(os.tmpdir(), 'latest_report.json'), JSON.stringify(mergedRecords, null, 2), 'utf8');
               } catch (_) {}
             }
           }

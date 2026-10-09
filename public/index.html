@@ -1117,6 +1117,43 @@ function setStatusFilter(filterType) {
     document.getElementById('pillAll').classList.add('active');
   }
 
+  // Auto-align date presets to match selected status filter and prevent 0-row conflicts:
+  const presetSelect = document.getElementById('datePreset');
+  const fromInput = document.getElementById('dateFrom');
+  const toInput = document.getElementById('dateTo');
+  const dateCriteria = document.getElementById('dateCriteriaField');
+  const today = new Date();
+  const todayStr = today.toISOString().split('T')[0];
+
+  if (filterType === 'active') {
+    // Active items expire in the FUTURE. If date filter is restricted to past dates, reset to All Dates
+    if (presetSelect.value === 'since_2024' || presetSelect.value === 'already_expired' || (toInput.value && toInput.value < todayStr)) {
+      presetSelect.value = 'all';
+      fromInput.value = '';
+      toInput.value = '';
+    }
+  } else if (filterType === 'expiring') {
+    // Expiring Soon items expire in the next 30 days. Set next 30 days preset if previously restricted to past dates
+    if (presetSelect.value === 'since_2024' || presetSelect.value === 'already_expired' || (toInput.value && toInput.value < todayStr)) {
+      presetSelect.value = 'next_30';
+      dateCriteria.value = 'expire_date';
+      fromInput.value = todayStr;
+      const future = new Date(today);
+      future.setDate(future.getDate() + 30);
+      toInput.value = future.toISOString().split('T')[0];
+    }
+  } else if (filterType === 'expired') {
+    // If date preset was set to future dates (e.g. next_30, next_90), switch back to since_2024
+    if (presetSelect.value === 'next_30' || presetSelect.value === 'next_90' || (fromInput.value && fromInput.value >= todayStr)) {
+      presetSelect.value = 'since_2024';
+      dateCriteria.value = 'expire_date';
+      fromInput.value = '2024-04-01';
+      const yesterday = new Date(today);
+      yesterday.setDate(yesterday.getDate() - 1);
+      toInput.value = yesterday.toISOString().split('T')[0];
+    }
+  }
+
   currentPage = 1;
   applyFilters();
 }
@@ -1143,6 +1180,7 @@ function handleDatePresetChange() {
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
     toInput.value = yesterday.toISOString().split('T')[0];
+    setStatusFilter('expired');
   } else if (preset === 'past_2_years') {
     const past2Years = new Date(today);
     past2Years.setFullYear(past2Years.getFullYear() - 2);
@@ -1153,11 +1191,15 @@ function handleDatePresetChange() {
     const future = new Date(today);
     future.setDate(future.getDate() + 30);
     toInput.value = future.toISOString().split('T')[0];
+    document.getElementById('dateCriteriaField').value = 'expire_date';
+    setStatusFilter('expiring');
   } else if (preset === 'next_90') {
     fromInput.value = todayStr;
     const future = new Date(today);
     future.setDate(future.getDate() + 90);
     toInput.value = future.toISOString().split('T')[0];
+    document.getElementById('dateCriteriaField').value = 'expire_date';
+    setStatusFilter('expiring');
   } else if (preset === 'this_month') {
     const startMonth = new Date(today.getFullYear(), today.getMonth(), 1);
     const endMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0);

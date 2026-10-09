@@ -637,13 +637,57 @@ function toCSV(records) {
   return [headers.join(','), ...rows].join('\r\n');
 }
 
+/**
+ * Merges newly extracted records into an existing dataset.
+ * Uses composite key: invoice_number + sku + serial_number + item_name to prevent duplicates
+ * and preserve historical expired items across partial syncs.
+ */
+function mergeReportRecords(existingRecords = [], newRecords = []) {
+  if (!Array.isArray(existingRecords) || existingRecords.length === 0) {
+    return Array.isArray(newRecords) ? newRecords : [];
+  }
+  if (!Array.isArray(newRecords) || newRecords.length === 0) {
+    return existingRecords;
+  }
+
+  const recordMap = new Map();
+
+  // 1. Seed with existing historical records
+  for (const r of existingRecords) {
+    if (!r) continue;
+    const key = `${r.invoice_number || ''}_${r.sku || ''}_${r.serial_number || ''}_${r.item_name || ''}`;
+    recordMap.set(key, r);
+  }
+
+  // 2. Overwrite / insert with newly synced records
+  for (const r of newRecords) {
+    if (!r) continue;
+    const key = `${r.invoice_number || ''}_${r.sku || ''}_${r.serial_number || ''}_${r.item_name || ''}`;
+    recordMap.set(key, r);
+  }
+
+  const merged = Array.from(recordMap.values());
+  merged.sort((a, b) => (b.invoice_date || '').localeCompare(a.invoice_date || ''));
+  return merged;
+}
+
 // Standalone CLI execution
 if (require.main === module) {
   (async () => {
     try {
       // 1. Extract ALL products (Expired + Expiring Soon + Active) for full intelligence & dashboard
-      const allRecords = await extractAllExpiredProducts({ onlyExpired: false });
+      const extractedRecords = await extractAllExpiredProducts({ onlyExpired: false });
       
+      let existingRecords = [];
+      try {
+        const jsonPath = path.join(__dirname, 'latest_report.json');
+        if (fs.existsSync(jsonPath)) {
+          existingRecords = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+        }
+      } catch (_) {}
+
+      const allRecords = mergeReportRecords(existingRecords, extractedRecords);
+
       // 2. Save full dataset to latest_report.json for Web UI
       fs.writeFileSync(path.join(__dirname, 'latest_report.json'), JSON.stringify(allRecords, null, 2), 'utf8');
 
@@ -685,6 +729,7 @@ if (require.main === module) {
 
 module.exports = {
   extractAllExpiredProducts,
+  mergeReportRecords,
   toCSV,
   detectWarrantyMonths,
   calculateExpiryDate,

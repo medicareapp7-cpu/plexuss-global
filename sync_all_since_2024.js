@@ -189,22 +189,24 @@ async function main() {
         if (skuF) sku = skuF.value || skuF.value_formatted || '';
       }
 
-      // Check explicit expiry in Zoho
+      // Check explicit expiry in Zoho (matching Deluge logic)
       let explicitExpire = null;
       if (Array.isArray(cfs)) {
-        const expF = cfs.find(f => f.api_name === 'cf_warranty_expired' || f.api_name === 'cf_sla_period');
-        if (expF && expF.value) {
-          explicitExpire = parseZohoDate(expF.value) || parseZohoDate(expF.value_formatted);
+        for (const f of cfs) {
+          const apiName = String(f.api_name || '').toLowerCase().trim();
+          if (apiName === 'cf_warranty_expired' || apiName === 'cf_sla_period') {
+            const val = String(f.value || f.value_formatted || '').trim();
+            if (val && !val.toLowerCase().includes('yy') && val !== 'N/A' && val !== 'null') {
+              explicitExpire = parseZohoDate(val);
+              if (explicitExpire) break;
+            }
+          }
         }
       }
 
-      let warrantyMonths = detectWarrantyMonths(itemName, item.description || '', sku);
-      let expireDate = explicitExpire;
-      if (!expireDate && invDate) {
-        expireDate = calculateExpiryDate(invDate, warrantyMonths);
-      }
-
-      if (!expireDate) continue;
+      // If item has no explicit warranty date in Zoho, skip it
+      if (!explicitExpire) continue;
+      const expireDate = explicitExpire;
 
       // Only include items that expired ON or AFTER minExpireDate (2024-04-01 onwards)
       if (expireDate < minExpireDate) continue;

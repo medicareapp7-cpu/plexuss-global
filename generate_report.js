@@ -286,69 +286,75 @@ function calculateExpiryDate(dateStr, warrantyMonths) {
 }
 
 /**
- * Extracts Expiry Date ONLY from the explicit Zoho Books 'WARRANTY EXPIRED' (cf_warranty_expired) custom field.
- * If this field is not set in Zoho, returns null (no fallback calculation).
+ * Strictly checks custom fields for Warranty / SLA Date (matching Zoho Books Deluge logic)
  * 
- * Rule: A product is EXPIRED only if its WARRANTY EXPIRED date from Zoho has passed today.
+ * Deluge Reference:
+ * itemCustomFields = item.get("item_custom_fields");
+ * if(itemCustomFields != null) {
+ *   for each customField in itemCustomFields {
+ *     fieldAPIName = ifnull(customField.get("api_name"),"").toString().toLowerCase().trim();
+ *     if(fieldAPIName == "cf_sla_period" || fieldAPIName == "cf_warranty_expired") {
+ *       cfDateVal = ifnull(customField.get("value"),"").toString().trim();
+ *       if(cfDateVal == "" && customField.containsKey("value_formatted")) {
+ *         cfDateVal = ifnull(customField.get("value_formatted"),"").toString().trim();
+ *       }
+ *       if(cfDateVal != "") {
+ *         warrantyDateText = cfDateVal;
+ *       }
+ *     }
+ *   }
+ * }
+ * 
+ * If no warranty/SLA date is entered in Zoho, returns { expireDate: null, isExplicit: false }.
+ * Strictly do NOT estimate or fall back to invoice date!
  */
 function extractLineItemExpiryDate(item) {
-  const possibleApiNames = [
-    'cf_warranty_expired',
-    'cf_warranty_expiry',
-    'cf_warranty_expire',
-    'cf_warranty_expiry_date',
-    'cf_expiry_date',
-    'cf_sla_period',
-    'sla_period',
-  ];
+  let warrantyDateText = "";
 
-  const possibleLabels = [
-    'warranty expired',
-    'warranty expiry',
-    'warranty expire',
-    'expiry date',
-    'sla period',
-  ];
+  // 1. Direct properties check (if flattened)
+  if (item.cf_warranty_expired && typeof item.cf_warranty_expired === 'string' && item.cf_warranty_expired.trim()) {
+    warrantyDateText = item.cf_warranty_expired.trim();
+  } else if (item.cf_sla_period && typeof item.cf_sla_period === 'string' && item.cf_sla_period.trim()) {
+    warrantyDateText = item.cf_sla_period.trim();
+  }
 
-  // 1. Check direct cf_ properties on item object
-  for (const key of possibleApiNames) {
-    if (item[key]) {
-      const parsed = parseZohoDate(item[key]);
-      if (parsed) return { expireDate: parsed, isExplicit: true };
+  // 2. Check item_custom_fields array (strictly matching Zoho Books Deluge logic)
+  const itemCustomFields = item.item_custom_fields || item.line_item_custom_fields || item.custom_fields;
+  if (Array.isArray(itemCustomFields)) {
+    for (const customField of itemCustomFields) {
+      if (!customField) continue;
+      const fieldAPIName = String(customField.api_name || '').toLowerCase().trim();
+
+      if (fieldAPIName === 'cf_sla_period' || fieldAPIName === 'cf_warranty_expired') {
+        let cfDateVal = String(customField.value != null ? customField.value : '').trim();
+        if ((!cfDateVal || cfDateVal === 'null') && customField.value_formatted != null) {
+          cfDateVal = String(customField.value_formatted).trim();
+        }
+
+        // Filter out empty placeholders like 'MM/dd/yyyy', 'dd.MM.yyyy', 'N/A', 'null'
+        if (
+          cfDateVal &&
+          cfDateVal !== 'null' &&
+          cfDateVal !== 'N/A' &&
+          !cfDateVal.toLowerCase().includes('yy') &&
+          !cfDateVal.toLowerCase().includes('mm')
+        ) {
+          warrantyDateText = cfDateVal;
+        }
+      }
     }
   }
 
-  // 2. Check item_custom_fields array (Zoho line item custom fields)
-  const fieldArrays = [
-    item.item_custom_fields,
-    item.line_item_custom_fields,
-    item.custom_fields
-  ];
-
-  for (const arr of fieldArrays) {
-    if (!Array.isArray(arr)) continue;
-    for (const field of arr) {
-      const apiName = String(field.api_name || '').toLowerCase().trim();
-      const label = String(field.label || '').toLowerCase().trim();
-
-      const isWarrantyField = possibleApiNames.includes(apiName) ||
-                              possibleLabels.includes(label) ||
-                              apiName.includes('warranty_expir') ||
-                              label.includes('warranty expir');
-
-      if (!isWarrantyField) continue;
-
-      // Prefer ISO value first, then value_formatted
-      const isoVal = parseZohoDate(field.value);
-      if (isoVal) return { expireDate: isoVal, isExplicit: true };
-
-      const fmtVal = parseZohoDate(field.value_formatted);
-      if (fmtVal) return { expireDate: fmtVal, isExplicit: true };
-    }
+  if (!warrantyDateText) {
+    return { expireDate: null, isExplicit: false };
   }
 
-  // 3. No WARRANTY EXPIRED date found in Zoho → do NOT estimate from invoice date
-  return { expireDate: null, isExplicit: false };
+  const parsed = parseZohoDate(warrantyDateText);
+  if (!parsed) {
+    return { expireDate: null, isExplicit: false };
+  }
+
+  return { expireDate: parsed, isExplicit: true };
 }
 
 const INVOICE_CACHE_PATH = path.join(__dirname, 'invoices_cache.json');
@@ -510,37 +516,26 @@ async function extractAllExpiredProducts(options = {}) {
       const quantity = Number(item.quantity || 1);
       const subTotal = Number(item.item_total || (itemRate * quantity) || 0);
 
-      // Step 1: Check explicit cf_warranty_expired in Zoho
+      // Step 1: Check explicit cf_warranty_expired or cf_sla_period in Zoho
       const expiryInfo = extractLineItemExpiryDate(item);
-      let expireDate = expiryInfo.expireDate;
-      let warrantyMonths = customWarrantyMonths || DEFAULT_WARRANTY_MONTHS || 12;
+      const expireDate = expiryInfo.expireDate;
 
-      if (expireDate) {
-        // Calculate warranty months for display (invoice date → expiry date)
-        if (invDate) {
-          const d1 = new Date(invDate);
-          const d2 = new Date(expireDate);
-          if (!isNaN(d1.getTime()) && !isNaN(d2.getTime())) {
-            const diff = (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth());
-            if (diff > 0) warrantyMonths = diff;
-          }
-        }
-      } else {
-        // Step 2: No explicit date → detect warranty period from product name/SKU/description
-        const detected = detectWarrantyMonths(itemName, item.description || '', sku);
-        warrantyMonths = detected || customWarrantyMonths || DEFAULT_WARRANTY_MONTHS || 12;
-        if (invDate) {
-          expireDate = calculateExpiryDate(invDate, warrantyMonths);
-        }
+      // STRICT: If this product does NOT have a warranty or SLA date set in Zoho Books custom fields,
+      // it has NO warranty! Skip it completely so it is never falsely reported as expired!
+      if (!expireDate) {
+        continue;
       }
 
-      // Step 3: Final fallback — invoice date + 12 months
-      if (!expireDate && invDate) {
-        expireDate = calculateExpiryDate(invDate, 12);
+      // Calculate warranty months for display (invoice date → expiry date)
+      let warrantyMonths = 12;
+      if (invDate) {
+        const d1 = new Date(invDate);
+        const d2 = new Date(expireDate);
+        if (!isNaN(d1.getTime()) && !isNaN(d2.getTime())) {
+          const diff = (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth());
+          if (diff > 0) warrantyMonths = diff;
+        }
       }
-
-      // No date at all → skip
-      if (!expireDate) continue;
 
       const expDateObj = new Date(expireDate);
       expDateObj.setHours(0, 0, 0, 0);

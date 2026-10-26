@@ -204,9 +204,18 @@ async function main() {
         }
       }
 
-      // If item has no explicit warranty date in Zoho, skip it
-      if (!explicitExpire) continue;
-      const expireDate = explicitExpire;
+      // Historical rule: before May 9, 2025, calculate from invoice date + warranty months
+      let expireDate = explicitExpire;
+      if (!expireDate) {
+        const CUSTOM_FIELD_INTRODUCED_DATE = '2025-05-09';
+        if (invDate && invDate < CUSTOM_FIELD_INTRODUCED_DATE && invDate >= '2023-04-01') {
+          const wMonths = detectWarrantyMonths(itemName, item.description || '', sku) || 12;
+          expireDate = calculateExpiryDate(invDate, wMonths);
+        }
+      }
+
+      // If no warranty date, skip it
+      if (!expireDate) continue;
 
       // Only include items that expired ON or AFTER minExpireDate (2024-04-01 onwards)
       if (expireDate < minExpireDate) continue;

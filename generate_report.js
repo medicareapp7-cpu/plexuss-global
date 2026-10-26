@@ -516,19 +516,31 @@ async function extractAllExpiredProducts(options = {}) {
       const quantity = Number(item.quantity || 1);
       const subTotal = Number(item.item_total || (itemRate * quantity) || 0);
 
-      // Step 1: Check explicit cf_warranty_expired or cf_sla_period in Zoho
+      // Step 1: Check explicit cf_warranty_expired or cf_sla_period in Zoho (Deluge logic)
       const expiryInfo = extractLineItemExpiryDate(item);
-      const expireDate = expiryInfo.expireDate;
+      let expireDate = expiryInfo.expireDate;
+      let warrantyMonths = 12;
 
-      // STRICT: If this product does NOT have a warranty or SLA date set in Zoho Books custom fields,
-      // it has NO warranty! Skip it completely so it is never falsely reported as expired!
+      // Historical rule:
+      // Zoho Books only introduced 'cf_warranty_expired' and 'cf_sla_period' custom fields on May 9, 2025.
+      // - For invoices from 2025-05-09 onwards: If the custom field was left empty (e.g. FY25-INV0901), strictly skip!
+      // - For historical invoices prior to 2025-05-09 (2024 and early 2025):
+      //   Calculate warranty from Invoice Date + warranty months so 2024 expired data is preserved!
+      if (!expireDate) {
+        const CUSTOM_FIELD_INTRODUCED_DATE = '2025-05-09';
+        if (invDate && invDate < CUSTOM_FIELD_INTRODUCED_DATE && invDate >= '2023-04-01') {
+          warrantyMonths = detectWarrantyMonths(itemName, item.description || '', sku) || customWarrantyMonths || DEFAULT_WARRANTY_MONTHS || 12;
+          expireDate = calculateExpiryDate(invDate, warrantyMonths);
+        }
+      }
+
+      // If still no valid expireDate, skip!
       if (!expireDate) {
         continue;
       }
 
       // Calculate warranty months for display (invoice date → expiry date)
-      let warrantyMonths = 12;
-      if (invDate) {
+      if (invDate && expireDate) {
         const d1 = new Date(invDate);
         const d2 = new Date(expireDate);
         if (!isNaN(d1.getTime()) && !isNaN(d2.getTime())) {

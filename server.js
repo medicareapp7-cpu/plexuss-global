@@ -104,6 +104,10 @@ function getAuthorizedUsers() {
     'thilina.a@plexuss.biz': {
       name: 'Thilina A.',
       password: cleanEnvPass(process.env.USER_PASS_THILINA)
+    },
+    'tilanka.k@plexuss.biz': {
+      name: 'Tilanka K.',
+      password: cleanEnvPass(process.env.USER_PASS_TILANKA)
     }
   };
 }

@@ -6,6 +6,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { extractAllExpiredProducts, toCSV, mergeReportRecords } = require('./generate_report');
 
 // Load environment variables
@@ -32,6 +33,227 @@ loadEnv();
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const TOKENS_PATH = path.join(__dirname, 'tokens.json');
+const SESSION_COOKIE_NAME = 'plexuss_session';
+const MAX_BODY_BYTES = 16 * 1024; // 16 KB limit for JSON POST bodies
+const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_LOGIN_ATTEMPTS = 5;
+const loginAttempts = new Map(); // key -> { count, resetAt }
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (fwd) return String(fwd).split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkLoginRateLimit(key) {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.delete(key);
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+  return { allowed: true };
+}
+
+function recordFailedLogin(key) {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginAttempts(key) {
+  loginAttempts.delete(key);
+}
+
+function passwordFingerprint(password) {
+  return crypto.createHash('sha256').update(`pv::${password}`).digest('base64url').slice(0, 16);
+}
+
+function cleanInput(val) {
+  return String(val || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+}
+
+function cleanEnvPass(val) {
+  if (!val) return null;
+  const cleaned = cleanInput(val).replace(/^["']|["']$/g, '');
+  return cleaned || null;
+}
+
+function getAuthorizedUsers() {
+  return {
+    'shehan.m@plexuss.biz': {
+      name: 'Shehan M.',
+      password: cleanEnvPass(process.env.USER_PASS_SHEHAN)
+    },
+    'eng01@plexuss.biz': {
+      name: 'Engineering 01',
+      password: cleanEnvPass(process.env.USER_PASS_ENG01)
+    },
+    'dasath.s@plexuss.biz': {
+      name: 'Dasath S.',
+      password: cleanEnvPass(process.env.USER_PASS_DASATH)
+    },
+    'thilina.a@plexuss.biz': {
+      name: 'Thilina A.',
+      password: cleanEnvPass(process.env.USER_PASS_THILINA)
+    }
+  };
+}
+
+function getSessionSecret() {
+  return process.env.SESSION_SECRET ||
+    crypto.createHash('sha256')
+      .update(`plexuss-global-session::${process.env.ZOHO_CLIENT_SECRET || 'ec379df0a288f63c59546f33cb821676e78407c5f3'}`)
+      .digest('hex');
+}
+
+function safeCompare(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a)).digest();
+  const hashB = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function signSession(payload) {
+  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifySession(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(data).digest('base64url');
+  if (!safeCompare(sig, expectedSig)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (!payload || !payload.email || !payload.exp || payload.exp < Date.now()) {
+      return null;
+    }
+    const users = getAuthorizedUsers();
+    const userRecord = users[payload.email.toLowerCase()];
+    if (!userRecord || !userRecord.password) return null;
+    // Invalidate existing sessions immediately if the user's password was changed
+    if (!payload.pv || !safeCompare(payload.pv, passwordFingerprint(userRecord.password))) {
+      return null;
+    }
+    return { email: payload.email.toLowerCase(), name: userRecord.name };
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const cookies = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const key = part.slice(0, idx).trim();
+      const rawVal = part.slice(idx + 1).trim();
+      try {
+        cookies[key] = decodeURIComponent(rawVal);
+      } catch (_) {
+        cookies[key] = rawVal;
+      }
+    }
+  }
+  return cookies;
+}
+
+function getAuthenticatedUser(req) {
+  const cookies = parseCookies(req);
+  return verifySession(cookies[SESSION_COOKIE_NAME]);
+}
+
+function isHttpsRequest(req) {
+  const proto = req.headers['x-forwarded-proto'] || (req.connection?.encrypted ? 'https' : 'http');
+  return String(proto).startsWith('https');
+}
+
+function isSameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // Non-browser or same-origin navigation without Origin header
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  if (!host) return false;
+  try {
+    const originHost = new URL(origin).host;
+    return originHost.toLowerCase() === String(host).toLowerCase();
+  } catch (_) {
+    return false;
+  }
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let body = '';
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(body || '{}'));
+      } catch (_) {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function applySecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+}
+
+function setSessionCookie(req, res, token, maxAgeSeconds) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req, res) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0'
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
 
 let cachedReport = null;
 let lastExtractedTime = null;
@@ -150,13 +372,112 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = parsedUrl.pathname;
 
-  // CORS Headers
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  // Apply strict security & anti-caching headers to every response
+  applySecurityHeaders(res);
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(200);
+  // Block cross-origin POST requests (CSRF protection)
+  if (req.method === 'POST' && !isSameOrigin(req)) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'Cross-origin requests are not allowed.' }));
+  }
+
+  // 0. Public Auth Routes (ONLY routes accessible without a valid session)
+  if (pathname === '/login' || pathname === '/login.html') {
+    if (getAuthenticatedUser(req)) {
+      res.writeHead(302, { Location: '/' });
+      return res.end();
+    }
+    const loginPath = path.join(PUBLIC_DIR, 'login.html');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return fs.createReadStream(loginPath).pipe(res);
+  }
+
+  if (pathname === '/logout') {
+    clearSessionCookie(req, res);
+    res.writeHead(302, { Location: '/login' });
+    return res.end();
+  }
+
+  if (pathname === '/api/auth/login' && req.method === 'POST') {
+    try {
+      const json = await readJsonBody(req);
+      const email = cleanInput(json.email).toLowerCase();
+      const password = cleanInput(json.password);
+      const remember = Boolean(json.remember);
+
+      if (!email || !password) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Email and password are required.' }));
+      }
+
+      const rateKey = `${getClientIp(req)}::${email}`;
+      const limit = checkLoginRateLimit(rateKey);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSec));
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          error: `Too many failed login attempts. Please try again in ${Math.ceil(limit.retryAfterSec / 60)} minute(s).`
+        }));
+      }
+
+      const users = getAuthorizedUsers();
+      const userRecord = users[email];
+      if (!userRecord || !userRecord.password || !safeCompare(password, userRecord.password)) {
+        recordFailedLogin(rateKey);
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Invalid email or password. Access is restricted to authorized Plexuss accounts.' }));
+      }
+
+      clearLoginAttempts(rateKey);
+      const maxAgeSeconds = remember ? 7 * 24 * 60 * 60 : 24 * 60 * 60;
+      const token = signSession({
+        email,
+        name: userRecord.name,
+        pv: passwordFingerprint(userRecord.password),
+        exp: Date.now() + maxAgeSeconds * 1000
+      });
+      setSessionCookie(req, res, token, maxAgeSeconds);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        success: true,
+        user: { email, name: userRecord.name }
+      }));
+    } catch (err) {
+      const status = err.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: status === 413 ? 'Request payload too large.' : 'Invalid request body.' }));
+    }
+  }
+
+  if (pathname === '/api/auth/logout' && req.method === 'POST') {
+    clearSessionCookie(req, res);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ success: true }));
+  }
+
+  if (pathname === '/api/auth/me') {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ authenticated: false }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ authenticated: true, user }));
+  }
+
+  // =========================================================================
+  // GLOBAL DEFAULT-DENY AUTHENTICATION GATE
+  // Every route below this line (dashboard, APIs, CSV export, Zoho OAuth,
+  // static files) is STRICTLY blocked unless the user is logged in.
+  // =========================================================================
+  const authenticatedUser = getAuthenticatedUser(req);
+  if (!authenticatedUser) {
+    if (pathname.startsWith('/api/')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Authentication required' }));
+    }
+    res.writeHead(302, { Location: '/login' });
     return res.end();
   }
 
@@ -210,37 +531,37 @@ const server = http.createServer(async (req, res) => {
 
   // 3. API: Save Code manually (from UI input)
   if (pathname === '/api/save-code' && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => body += chunk);
-    req.on('end', async () => {
-      try {
-        const json = JSON.parse(body || '{}');
-        const code = json.code;
-        if (!code) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ error: 'Code is required' }));
-        }
-        const result = await exchangeAuthCode(code);
-        if (result.success) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ success: true, message: 'Connected successfully!' }));
-        } else {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ error: result.error }));
-        }
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: e.message }));
+    try {
+      const json = await readJsonBody(req);
+      const code = json.code;
+      if (!code) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Code is required' }));
       }
-    });
-    return;
+      const result = await exchangeAuthCode(code);
+      if (result.success) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, message: 'Connected successfully!' }));
+      } else {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: result.error }));
+      }
+    } catch (e) {
+      const status = e.message === 'PAYLOAD_TOO_LARGE' ? 413 : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: e.message }));
+    }
   }
 
   // 4. API: Get Report Data
   if (pathname === '/api/report') {
+    if (!getAuthenticatedUser(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Authentication required' }));
+    }
     const refresh = parsedUrl.searchParams.get('refresh') === 'true';
     const warrantyMonths = parseInt(parsedUrl.searchParams.get('warranty_months') || '12', 10);
-    const fromDate = parsedUrl.searchParams.get('from_date') || '2024-04-01';
+    const fromDate = parsedUrl.searchParams.get('from_date') || process.env.REPORT_FROM_DATE || '2023-01-01';
 
     if (refresh || !cachedReport) {
       // If an extraction is already in progress, wait for it (don't spawn a new one)
@@ -341,6 +662,10 @@ const server = http.createServer(async (req, res) => {
 
   // 5. API: Download CSV
   if (pathname === '/api/download-csv') {
+    if (!getAuthenticatedUser(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Authentication required' }));
+    }
     const onlyExpired = parsedUrl.searchParams.get('only_expired') !== 'false';
     let data = cachedReport || [];
     if (onlyExpired) {
@@ -357,12 +682,18 @@ const server = http.createServer(async (req, res) => {
     return res.end(csvString);
   }
 
-  // 6. Static Files
-  let reqFile = pathname === '/' ? 'index.html' : pathname;
-  let fullPath = path.join(PUBLIC_DIR, reqFile);
+  // 6. Static Files (strictly confined to PUBLIC_DIR — prevents path traversal)
+  const publicRoot = path.resolve(PUBLIC_DIR);
+  let reqFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  let fullPath = path.resolve(publicRoot, reqFile);
+
+  if (!fullPath.startsWith(publicRoot + path.sep) && fullPath !== publicRoot) {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    return res.end('Forbidden');
+  }
 
   if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
-    fullPath = path.join(PUBLIC_DIR, 'index.html');
+    fullPath = path.join(publicRoot, 'index.html');
   }
 
   if (fs.existsSync(fullPath)) {

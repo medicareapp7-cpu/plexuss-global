@@ -387,7 +387,7 @@ function saveInvoiceCache(cache) {
 
 /** Main extraction function */
 async function extractAllExpiredProducts(options = {}) {
-  const fromDate = options.fromDate || '2024-04-01';
+  const fromDate = options.fromDate || process.env.REPORT_FROM_DATE || '2023-01-01';
   const onlyExpired = options.onlyExpired !== false; // default true
   const customWarrantyMonths = options.warrantyMonths || DEFAULT_WARRANTY_MONTHS;
   const today = new Date();

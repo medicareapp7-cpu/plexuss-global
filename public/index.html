@@ -851,6 +851,13 @@ td {
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
       Save as PDF / Print
     </button>
+    <div id="userChip" style="display:none; align-items:center; gap:8px; padding:6px 12px; border-radius:8px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); font-size:12px; color:#cbd5e1;">
+      <span id="userEmailLabel"></span>
+    </div>
+    <button class="btn btn-outline" id="logoutBtn" onclick="handleLogout()" title="Sign out">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      Logout
+    </button>
   </div>
 </header>
 
@@ -938,7 +945,7 @@ td {
       <div class="date-group">
         <span class="filter-label">Quick Preset:</span>
         <select class="select-input" id="datePreset" onchange="handleDatePresetChange()">
-          <option value="since_2024" selected>Since 2024-04-01 (Expired)</option>
+          <option value="since_2023" selected>Since 2023-01-01 (Expired)</option>
           <option value="all">All Dates</option>
           <option value="already_expired">Already Expired (Past Dates)</option>
           <option value="past_2_years">Past 2 Years (Last 24 Months)</option>
@@ -1069,7 +1076,11 @@ async function fetchReport(refresh = false) {
   }
 
   try {
-    const res = await fetch(`/api/report?refresh=${refresh ? 'true' : 'false'}&only_expired=false`);
+    const res = await fetch(`/api/report?refresh=${refresh ? 'true' : 'false'}&only_expired=false&from_date=2023-01-01`);
+    if (res.status === 401) {
+      window.location.href = '/login';
+      return;
+    }
     const rawText = await res.text();
     let data;
     try {
@@ -1089,8 +1100,8 @@ async function fetchReport(refresh = false) {
     const pd = document.getElementById('printDate');
     if (pd) pd.textContent = `Generated: ${new Date().toLocaleString()}`;
 
-    // Apply since_2024 preset on initial load if selected
-    if (document.getElementById('datePreset').value === 'since_2024') {
+    // Apply since_2023 preset on initial load if selected
+    if (document.getElementById('datePreset').value === 'since_2023') {
       handleDatePresetChange();
     } else {
       setStatusFilter(currentStatusFilter || 'all');
@@ -1127,14 +1138,14 @@ function setStatusFilter(filterType) {
 
   if (filterType === 'active') {
     // Active items expire in the FUTURE. If date filter is restricted to past dates, reset to All Dates
-    if (presetSelect.value === 'since_2024' || presetSelect.value === 'already_expired' || (toInput.value && toInput.value < todayStr)) {
+    if (presetSelect.value === 'since_2023' || presetSelect.value === 'already_expired' || (toInput.value && toInput.value < todayStr)) {
       presetSelect.value = 'all';
       fromInput.value = '';
       toInput.value = '';
     }
   } else if (filterType === 'expiring') {
     // Expiring Soon items expire in the next 30 days. Set next 30 days preset if previously restricted to past dates
-    if (presetSelect.value === 'since_2024' || presetSelect.value === 'already_expired' || (toInput.value && toInput.value < todayStr)) {
+    if (presetSelect.value === 'since_2023' || presetSelect.value === 'already_expired' || (toInput.value && toInput.value < todayStr)) {
       presetSelect.value = 'next_30';
       dateCriteria.value = 'expire_date';
       fromInput.value = todayStr;
@@ -1143,11 +1154,11 @@ function setStatusFilter(filterType) {
       toInput.value = future.toISOString().split('T')[0];
     }
   } else if (filterType === 'expired') {
-    // If date preset was set to future dates (e.g. next_30, next_90), switch back to since_2024
+    // If date preset was set to future dates (e.g. next_30, next_90), switch back to since_2023
     if (presetSelect.value === 'next_30' || presetSelect.value === 'next_90' || (fromInput.value && fromInput.value >= todayStr)) {
-      presetSelect.value = 'since_2024';
+      presetSelect.value = 'since_2023';
       dateCriteria.value = 'expire_date';
-      fromInput.value = '2024-04-01';
+      fromInput.value = '2023-01-01';
       const yesterday = new Date(today);
       yesterday.setDate(yesterday.getDate() - 1);
       toInput.value = yesterday.toISOString().split('T')[0];
@@ -1165,8 +1176,8 @@ function handleDatePresetChange() {
   const today = new Date();
   const todayStr = today.toISOString().split('T')[0];
 
-  if (preset === 'since_2024') {
-    fromInput.value = '2024-04-01';
+  if (preset === 'since_2023') {
+    fromInput.value = '2023-01-01';
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
     toInput.value = yesterday.toISOString().split('T')[0];
@@ -1510,7 +1521,45 @@ function exportFilteredCSV() {
   URL.revokeObjectURL(url);
 }
 
+async function loadCurrentUser() {
+  try {
+    const res = await fetch('/api/auth/me', { cache: 'no-store' });
+    if (res.status === 401) {
+      window.location.replace('/login');
+      return;
+    }
+    const data = await res.json();
+    if (data && data.user) {
+      const chip = document.getElementById('userChip');
+      const label = document.getElementById('userEmailLabel');
+      if (chip && label) {
+        label.textContent = data.user.email;
+        chip.style.display = 'inline-flex';
+      }
+    }
+  } catch (_) {}
+}
+
+async function handleLogout() {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' });
+  } catch (_) {}
+  rawRecords = [];
+  filteredRecords = [];
+  const tbody = document.getElementById('tableBody');
+  if (tbody) tbody.innerHTML = '';
+  window.location.replace('/login');
+}
+
+// Re-verify session if user navigates back via browser bfcache after logout
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) {
+    loadCurrentUser();
+  }
+});
+
 // Initial fetch
+loadCurrentUser();
 fetchReport();
 </script>
 </body>
